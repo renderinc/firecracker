@@ -1,0 +1,222 @@
+# Copyright 2026 Render Services, Inc. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Render Firecracker Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.17.0-render.1). Defaults to v<cargo-version>-<short-sha>."
+        required: false
+        type: string
+      publish_release:
+        description: "Create a GitHub Release (if false, only builds and uploads workflow artifacts)"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Mark the GitHub Release as a draft (only used when publish_release is true)"
+        required: false
+        default: true
+        type: boolean
+      build_aarch64:
+        description: "Also build aarch64 release tarball"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      draft: ${{ steps.meta.outputs.draft }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_BUILD_AARCH64: ${{ inputs.build_aarch64 }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+            DRAFT="false"
+            BUILD_AARCH64="true"
+          else
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+            else
+              CARGO_VER=$(awk -F'"' '/^version = / { print $2; exit }' src/firecracker/Cargo.toml)
+              SHORT_SHA=$(git rev-parse --short=7 HEAD)
+              TAG="v${CARGO_VER}-${SHORT_SHA}"
+            fi
+            PUBLISH="${INPUT_PUBLISH:-false}"
+            DRAFT="${INPUT_DRAFT:-true}"
+            BUILD_AARCH64="${INPUT_BUILD_AARCH64:-true}"
+          fi
+
+          PRERELEASE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          if [[ "${BUILD_AARCH64}" == "true" ]]; then
+            MATRIX='{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"},{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]}'
+          else
+            MATRIX='{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"}]}'
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "prerelease=${PRERELEASE}"
+            echo "publish=${PUBLISH}"
+            echo "draft=${DRAFT}"
+            echo "matrix=${MATRIX}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build static musl release binaries via devtool
+        run: ./tools/devtool -y make_release
+
+      - name: Package release tarball
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          SRC_DIR=$(find . -maxdepth 1 -type d -name "release-*-${ARCH}" | head -n 1)
+          if [[ -z "${SRC_DIR}" ]]; then
+            echo "error: release directory for ${ARCH} not found" >&2
+            exit 1
+          fi
+          SRC_DIR="${SRC_DIR#./}"
+          CARGO_VER="${SRC_DIR#release-}"
+          CARGO_VER="${CARGO_VER%-${ARCH}}"
+
+          DEST_DIR="release-${TAG}-${ARCH}"
+          if [[ "${SRC_DIR}" != "${DEST_DIR}" ]]; then
+            mv "${SRC_DIR}" "${DEST_DIR}"
+            # Rename versioned files inside the directory so paths match release-<tag>-<arch>/<bin>-<tag>-<arch>
+            for f in "${DEST_DIR}"/*; do
+              base=$(basename "${f}")
+              new_base="${base//${CARGO_VER}/${TAG}}"
+              if [[ "${base}" != "${new_base}" ]]; then
+                mv "${DEST_DIR}/${base}" "${DEST_DIR}/${new_base}"
+              fi
+            done
+            (
+              cd "${DEST_DIR}"
+              rm -f SHA256SUMS
+              find . -type f -not -name "SHA256SUMS" | sort | xargs sha256sum > SHA256SUMS
+            )
+          fi
+
+          # Ensure executable bit on release binaries (matches tools/gh_release.py)
+          for f in "${DEST_DIR}"/*-"${ARCH}"; do
+            if [[ -f "${f}" ]]; then
+              chmod 0755 "${f}"
+            fi
+          done
+
+          TARBALL="firecracker-${TAG}-${ARCH}.tgz"
+          tar -czf "${TARBALL}" "${DEST_DIR}"
+          sha256sum "${TARBALL}" > "${TARBALL}.sha256.txt"
+          cat "${TARBALL}.sha256.txt"
+          tar -tzf "${TARBALL}"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}
+          path: |
+            firecracker-${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}.tgz
+            firecracker-${{ needs.prepare.outputs.tag }}-${{ matrix.arch }}.tgz.sha256.txt
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          DRAFT: ${{ needs.prepare.outputs.draft }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+
+          FLAGS=(--repo "${REPO}" --title "Firecracker ${TAG}" --generate-notes)
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          if [[ "${DRAFT}" == "true" ]]; then
+            FLAGS+=(--draft)
+          fi
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --repo "${REPO}" --clobber
+          else
+            gh release create "${TAG}" dist/* "${FLAGS[@]}"
+          fi
+
+          if [[ -f "dist/firecracker-${TAG}-x86_64.tgz.sha256.txt" ]]; then
+            SHA256=$(awk '{ print $1 }' "dist/firecracker-${TAG}-x86_64.tgz.sha256.txt")
+            SAFE_NAME=$(echo "${TAG#v}" | tr '.-' '_')
+            {
+              echo "### Bazel \`MODULE.bazel\` snippet (x86_64)"
+              echo '```starlark'
+              echo "http_archive("
+              echo "    name = \"firecracker_${SAFE_NAME}_x86_64\","
+              echo "    build_file_content = \"\"\""
+              echo "exports_files(["
+              echo "    \"release-${TAG}-x86_64/firecracker-${TAG}-x86_64\","
+              echo "    \"release-${TAG}-x86_64/jailer-${TAG}-x86_64\","
+              echo "])"
+              echo "\"\"\","
+              echo "    sha256 = \"${SHA256}\","
+              echo "    url = \"https://github.com/${REPO}/releases/download/${TAG}/firecracker-${TAG}-x86_64.tgz\","
+              echo ")"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
