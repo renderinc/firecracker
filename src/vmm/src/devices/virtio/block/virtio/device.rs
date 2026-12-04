@@ -12,7 +12,7 @@ use std::io::{Seek, SeekFrom};
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::os::linux::fs::MetadataExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -64,15 +64,23 @@ pub struct DiskProperties {
     pub file_engine: FileEngine,
     pub nsectors: u64,
     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
+    pub direct_io: bool,
 }
 
 impl DiskProperties {
     // Helper function that opens the file with the proper access permissions
-    fn open_file(disk_image_path: &str, is_disk_read_only: bool) -> Result<File, VirtioBlockError> {
-        OpenOptions::new()
-            .read(true)
-            .write(!is_disk_read_only)
-            .open(PathBuf::from(&disk_image_path))
+    fn open_file(
+        disk_image_path: &str,
+        is_disk_read_only: bool,
+        direct_io: bool,
+    ) -> Result<File, VirtioBlockError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(!is_disk_read_only);
+        if direct_io {
+            options.custom_flags(libc::O_DIRECT);
+        }
+        options
+            .open(PathBuf::from(disk_image_path))
             .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))
     }
 
@@ -100,8 +108,9 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
         file_engine_type: FileEngineType,
+        direct_io: bool,
     ) -> Result<Self, VirtioBlockError> {
-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
+        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only, direct_io)?;
         let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
         let image_id = Self::build_disk_image_id(&disk_image);
 
@@ -111,6 +120,7 @@ impl DiskProperties {
                 .map_err(VirtioBlockError::FileEngine)?,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
+            direct_io,
         })
     }
 
@@ -120,7 +130,7 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
     ) -> Result<(), VirtioBlockError> {
-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
+        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only, self.direct_io)?;
         let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
 
         self.image_id = Self::build_disk_image_id(&disk_image);
@@ -320,6 +330,10 @@ pub struct VirtioBlockConfig {
     /// If set to true, the drive is opened in read-only mode. Otherwise, the
     /// drive is opened as read-write.
     pub is_read_only: bool,
+    /// If set to true, the backing file is opened with `O_DIRECT`, bypassing the
+    /// host page cache for both reads and writes.
+    #[serde(default)]
+    pub direct_io: bool,
     /// If set to true, the device advertises discard support to the guest.
     pub discard: bool,
     /// Path of the backing file on the host
@@ -349,6 +363,7 @@ impl TryFrom<&BlockDeviceConfig> for VirtioBlockConfig {
                 dmb_size_mib: value.dmb_size_mib,
 
                 is_read_only: value.is_read_only.unwrap_or(false),
+                direct_io: value.direct_io.unwrap_or(false),
                 discard: value.discard.unwrap_or(false),
                 path_on_host: path_on_host.clone(),
                 rate_limiter: value.rate_limiter,
@@ -372,6 +387,7 @@ impl From<VirtioBlockConfig> for BlockDeviceConfig {
             dmb_size_mib: value.dmb_size_mib,
 
             is_read_only: Some(value.is_read_only),
+            direct_io: value.direct_io.then_some(true),
             discard: Some(value.discard),
             path_on_host: Some(value.path_on_host),
             rate_limiter: value.rate_limiter,
@@ -442,6 +458,7 @@ impl VirtioBlock {
             config.path_on_host,
             config.is_read_only,
             config.file_engine_type,
+            config.direct_io,
         )?;
 
         let rate_limiter = config
@@ -525,6 +542,7 @@ impl VirtioBlock {
             is_root_device: self.root_device,
             partuuid: self.partuuid.clone(),
             is_read_only: self.read_only,
+            direct_io: self.disk.direct_io,
             discard: self.avail_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
             cache_type: self.cache_type,
             dmb_size_mib: self.dmb_size_mib,
@@ -942,6 +960,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
@@ -961,6 +980,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: None,
+            direct_io: None,
             discard: None,
             path_on_host: None,
             rate_limiter: None,
@@ -980,6 +1000,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
@@ -1000,16 +1021,20 @@ mod tests {
         f.as_file().set_len(size).unwrap();
 
         for engine in [FileEngineType::Sync, FileEngineType::Async] {
-            let disk_properties =
-                DiskProperties::new(String::from(f.as_path().to_str().unwrap()), true, engine)
-                    .unwrap();
+            let disk_properties = DiskProperties::new(
+                String::from(f.as_path().to_str().unwrap()),
+                true,
+                engine,
+                false,
+            )
+            .unwrap();
 
             assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
             assert_eq!(disk_properties.nsectors, num_sectors);
             // Testing `backing_file.virtio_block_disk_image_id()` implies
             // duplicating that logic in tests, so skipping it.
 
-            let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
+            let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine, false);
             assert!(
                 matches!(res, Err(VirtioBlockError::BackingFile(_, _))),
                 "{:?}",
@@ -1071,6 +1096,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: true,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1100,6 +1126,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: true,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1121,6 +1148,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: true,
+            direct_io: false,
             discard: true,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -1145,6 +1173,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: true,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: None,
@@ -2209,6 +2238,50 @@ mod tests {
                 mdata.st_ino()
             );
             assert_eq!(block.disk.image_id, id.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_direct_io_open_flags_and_update() {
+        let f1 = TempFile::new().unwrap();
+        f1.as_file().set_len(0x1000).unwrap();
+        let f2 = TempFile::new().unwrap();
+        f2.as_file().set_len(0x1000).unwrap();
+
+        let fd_has_o_direct = |file: &File| -> bool {
+            // SAFETY: `file` is a valid open file descriptor and `F_GETFL` takes no extra args.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            (flags & libc::O_DIRECT) != 0
+        };
+
+        let buffered = super::super::test_utils::default_block_with_path(
+            f1.as_path().to_str().unwrap().to_string(),
+            FileEngineType::Sync,
+        );
+        assert!(!fd_has_o_direct(buffered.disk.file_engine.file()));
+        assert_eq!(BlockDeviceConfig::from(buffered.config()).direct_io, None);
+
+        let mut direct_cfg = buffered.config();
+        direct_cfg.direct_io = true;
+        match VirtioBlock::new(direct_cfg) {
+            Ok(mut direct) => {
+                assert!(fd_has_o_direct(direct.disk.file_engine.file()));
+                assert_eq!(
+                    BlockDeviceConfig::from(direct.config()).direct_io,
+                    Some(true)
+                );
+
+                // Updating the backing path preserves O_DIRECT.
+                direct
+                    .update_disk_image(f2.as_path().to_str().unwrap().to_string())
+                    .unwrap();
+                assert!(fd_has_o_direct(direct.disk.file_engine.file()));
+            }
+            // Some test environments mount `/tmp` on tmpfs, which rejects O_DIRECT with EINVAL.
+            Err(VirtioBlockError::BackingFile(err, _))
+                if err.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(err) => panic!("unexpected error opening with O_DIRECT: {err}"),
         }
     }
 }

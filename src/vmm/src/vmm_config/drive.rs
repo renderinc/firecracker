@@ -57,6 +57,10 @@ pub struct BlockDeviceConfig {
     /// If set to true, the drive is opened in read-only mode. Otherwise, the
     /// drive is opened as read-write.
     pub is_read_only: Option<bool>,
+    /// If set to true, the backing file is opened with `O_DIRECT`, bypassing the
+    /// host page cache for both reads and writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_io: Option<bool>,
     /// If set to true, the drive advertises discard support to the guest.
     pub discard: Option<bool>,
     /// Path of the drive.
@@ -220,6 +224,7 @@ mod tests {
                 partuuid: self.partuuid.clone(),
                 is_root_device: self.is_root_device,
                 is_read_only: self.is_read_only,
+                direct_io: self.direct_io,
                 discard: self.discard,
                 cache_type: self.cache_type,
                 dmb_size_mib: self.dmb_size_mib,
@@ -254,6 +259,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path),
             rate_limiter: None,
@@ -292,6 +298,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path),
             rate_limiter: None,
@@ -328,6 +335,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path),
             rate_limiter: None,
@@ -361,6 +369,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -381,6 +390,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -412,6 +422,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -432,6 +443,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -452,6 +464,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_3),
             rate_limiter: None,
@@ -497,6 +510,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -517,6 +531,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -537,6 +552,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_3),
             rate_limiter: None,
@@ -583,6 +599,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_1.clone()),
             rate_limiter: None,
@@ -605,6 +622,7 @@ mod tests {
             dmb_size_mib: Some(initial_dmb),
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_2.clone()),
             rate_limiter: None,
@@ -698,6 +716,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_1),
             rate_limiter: None,
@@ -718,6 +737,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(false),
+            direct_io: None,
             discard: None,
             path_on_host: Some(dummy_path_2),
             rate_limiter: None,
@@ -748,6 +768,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: Some(false),
             path_on_host: Some(dummy_file.as_path().to_str().unwrap().to_string()),
             rate_limiter: None,
@@ -787,6 +808,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some(backing_file.as_path().to_str().unwrap().to_string()),
             rate_limiter: None,
@@ -805,5 +827,24 @@ mod tests {
             block_devs.devices.pop_back().unwrap().lock().unwrap().id(),
             block_id
         );
+    }
+
+    #[test]
+    fn test_deserialize_direct_io() {
+        let minimal: BlockDeviceConfig =
+            serde_json::from_str(r#"{"drive_id": "test_id", "is_root_device": true}"#).unwrap();
+        assert_eq!(minimal.direct_io, None);
+
+        let enabled: BlockDeviceConfig = serde_json::from_str(
+            r#"{"drive_id": "test_id", "is_root_device": true, "direct_io": true}"#,
+        )
+        .unwrap();
+        assert_eq!(enabled.direct_io, Some(true));
+
+        let disabled: BlockDeviceConfig = serde_json::from_str(
+            r#"{"drive_id": "test_id", "is_root_device": true, "direct_io": false}"#,
+        )
+        .unwrap();
+        assert_eq!(disabled.direct_io, Some(false));
     }
 }

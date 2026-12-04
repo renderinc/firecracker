@@ -43,6 +43,7 @@ pub fn default_block_with_path(path: String, file_engine_type: FileEngineType) -
         is_root_device: false,
         partuuid: None,
         is_read_only: false,
+        direct_io: false,
         discard: false,
         cache_type: CacheType::Unsafe,
         dmb_size_mib: None,

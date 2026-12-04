@@ -63,6 +63,8 @@ pub struct VirtioBlockState {
     blk_size: u32,
     topology: VirtioBlkTopology,
     discard_sector_alignment: u32,
+    #[serde(default)]
+    direct_io: bool,
 }
 
 impl Persist<'_> for VirtioBlock {
@@ -84,6 +86,7 @@ impl Persist<'_> for VirtioBlock {
             blk_size: self.config_space.blk_size,
             topology: self.config_space.topology,
             discard_sector_alignment: self.config_space.discard_sector_alignment,
+            direct_io: self.disk.direct_io,
         }
     }
 
@@ -99,6 +102,7 @@ impl Persist<'_> for VirtioBlock {
             state.disk_path.clone(),
             is_read_only,
             state.file_engine_type.into(),
+            state.direct_io,
         )?;
 
         let queue_evts = [EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd)?];
@@ -171,6 +175,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: false,
             cache_type: CacheType::Writeback,
             dmb_size_mib: None,
@@ -216,6 +221,7 @@ mod tests {
             is_root_device: false,
             partuuid: None,
             is_read_only: false,
+            direct_io: false,
             discard: false,
             cache_type: CacheType::Unsafe,
             dmb_size_mib: Some(DmbSizeMib::try_from(32).unwrap()),

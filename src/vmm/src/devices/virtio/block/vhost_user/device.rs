@@ -67,9 +67,10 @@ impl TryFrom<&BlockDeviceConfig> for VhostUserBlockConfig {
     type Error = VhostUserBlockError;
 
     fn try_from(value: &BlockDeviceConfig) -> Result<Self, Self::Error> {
-        if let (Some(socket), None, None, None, None, None, None, None, None) = (
+        if let (Some(socket), None, None, None, None, None, None, None, None, None) = (
             &value.socket,
             &value.is_read_only,
+            &value.direct_io,
             &value.discard,
             &value.path_on_host,
             &value.rate_limiter,
@@ -102,6 +103,7 @@ impl From<VhostUserBlockConfig> for BlockDeviceConfig {
             dmb_size_mib: None,
 
             is_read_only: None,
+            direct_io: None,
             discard: None,
             path_on_host: None,
             rate_limiter: None,
@@ -423,6 +425,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: None,
+            direct_io: None,
             discard: None,
             path_on_host: None,
             rate_limiter: None,
@@ -448,6 +451,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
@@ -467,6 +471,7 @@ mod tests {
             dmb_size_mib: None,
 
             is_read_only: Some(true),
+            direct_io: None,
             discard: None,
             path_on_host: Some("path".to_string()),
             rate_limiter: None,
