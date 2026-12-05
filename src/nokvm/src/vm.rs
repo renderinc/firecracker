@@ -88,13 +88,10 @@ fn dup_eventfd(fd: &EventFd) -> Result<EventFd> {
 
 impl VmFd {
     pub(crate) fn new() -> Result<Self> {
-        match File::open("/dev/null") {
-            Ok(file) => Ok(VmFd {
-                file,
-                shared: Arc::default(),
-            }),
-            Err(e) => errno(e.raw_os_error().unwrap_or(libc::EIO)),
-        }
+        Ok(VmFd {
+            file: crate::placeholder_file(c"nokvm_vm")?,
+            shared: Arc::default(),
+        })
     }
 
     /// Records a memory region; a zero size deletes the slot.

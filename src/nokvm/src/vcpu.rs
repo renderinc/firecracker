@@ -149,7 +149,8 @@ impl VcpuFd {
         };
         let Some(engine) = engine else {
             while !self.immediate_exit() {
-                std::thread::sleep(KICK_POLL);
+                // A futex wait: the vCPU seccomp filter allows futex but not clock_nanosleep.
+                std::thread::park_timeout(KICK_POLL);
             }
             return Err(Error::new(libc::EINTR));
         };

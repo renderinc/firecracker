@@ -37,3 +37,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn errno<T>(code: i32) -> Result<T> {
     Err(Error::new(code))
 }
+
+/// An fd to stand in for a KVM fd. A memfd, since the jailer's chroot has no /dev/null.
+pub(crate) fn placeholder_file(name: &std::ffi::CStr) -> Result<std::fs::File> {
+    // SAFETY: name is a valid C string; the flags are valid.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EMFILE));
+    }
+    // SAFETY: fd is a freshly created descriptor we own.
+    Ok(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) })
+}

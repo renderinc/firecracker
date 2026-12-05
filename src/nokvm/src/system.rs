@@ -44,10 +44,9 @@ pub struct Kvm {
 impl Kvm {
     /// Creates the stand-in. Never fails for lack of KVM.
     pub fn new() -> Result<Self> {
-        match File::open("/dev/null") {
-            Ok(file) => Ok(Kvm { file }),
-            Err(err) => errno(err.raw_os_error().unwrap_or(libc::EIO)),
-        }
+        Ok(Kvm {
+            file: crate::placeholder_file(c"nokvm")?,
+        })
     }
 
     /// The KVM API version Firecracker expects.
