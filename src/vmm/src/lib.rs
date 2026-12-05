@@ -12,6 +12,12 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 #![allow(clippy::blanket_clippy_restriction_lints)]
 
+// The KVM layer: the real one, or a stand-in that needs no /dev/kvm.
+#[cfg(not(feature = "nokvm"))]
+extern crate kvm_ioctls_real as kvm_ioctls;
+#[cfg(feature = "nokvm")]
+extern crate nokvm as kvm_ioctls;
+
 /// Implements platform specific functionality.
 /// Supported platforms: x86_64 and aarch64.
 pub mod arch;

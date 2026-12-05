@@ -1010,6 +1010,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nokvm"
+version = "0.1.0"
+dependencies = [
+ "kvm-bindings",
+ "kvm-ioctls",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "vmm-sys-util",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1681,6 +1694,7 @@ dependencies = [
  "log-instrument",
  "memfd",
  "micro_http",
+ "nokvm",
  "proptest",
  "semver",
  "serde",
