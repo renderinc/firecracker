@@ -16,6 +16,18 @@ use std::time::Duration;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::vm::{VmShared, lock};
+
+mod http;
+mod mem;
+mod mmio;
+mod virtq;
+mod vsock;
+
+use http::App;
+use mem::Mem;
+use mmio::{Bump, Device};
+use serde::{Deserialize, Serialize};
+use vsock::Vsock;
 use crate::{Result, errno};
 
 /// Why the guest handed control back to vCPU 0.
@@ -171,12 +183,94 @@ impl Ctx {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct Guest {
+    bump: Bump,
+    vsock: Option<Vsock>,
+    app: App,
+}
+
+const STATE_MAGIC: u64 = u64::from_le_bytes(*b"NOKVMST1");
+// Guest RAM the stand-in owns: saved state first, then queues and buffers. It sits mid-RAM
+// because the kernel loads low and an initrd loads at the top.
+const AREA: u64 = 8 << 20;
+const STATE_MAX: u64 = 1 << 20;
+
+fn area_base(mem: &Mem) -> u64 {
+    (mem.low_ram_end() / 2) & !((2 << 20) - 1)
+}
+
+fn load(mem: &Mem, base: u64) -> Option<Guest> {
+    if mem.u64(base) != STATE_MAGIC {
+        return None;
+    }
+    let len = u64::from(mem.u32(base + 8)).min(STATE_MAX - 12);
+    serde_json::from_slice(&mem.read_vec(base + 12, len as usize)).ok()
+}
+
+fn save(mem: &Mem, base: u64, g: &Guest) {
+    match serde_json::to_vec(g) {
+        Ok(b) if (b.len() as u64) <= STATE_MAX - 12 => {
+            mem.write(base + 12, &b);
+            mem.set_u32(base + 8, b.len() as u32);
+            mem.set_u64(base, STATE_MAGIC);
+        }
+        _ => log::error!("nokvm guest: state does not fit in {STATE_MAX} bytes"),
+    }
+}
+
+fn boot(ctx: &Ctx, mem: &Mem, base: u64) -> mmio::Io<Guest> {
+    let mut bump = Bump { next: base + STATE_MAX, end: base + AREA };
+    let mut vsock = None;
+    for slot in mmio::parse_slots(&mmio::read_cmdline(mem)) {
+        let id = Device::probe(ctx, slot)?;
+        if id == vsock::DEVICE_ID && vsock.is_none() {
+            if let Some(dev) = Device::init(ctx, mem, &mut bump, slot, id, vsock::FEATURES)? {
+                vsock = Vsock::new(ctx, mem, &mut bump, dev, vec![http::PORT])?;
+            }
+        }
+    }
+    log::info!("nokvm guest: booted, vsock {}", if vsock.is_some() { "up" } else { "absent" });
+    Ok(Guest { bump, vsock, app: App::default() })
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(crate::vm::realtime_ns() / 1_000_000).unwrap_or(0)
+}
+
 fn run(ctx: Ctx) {
     if ctx.go().is_err() {
         return;
     }
+    let mem = Mem::new(lock(&ctx.shared.regions).clone());
+    let base = area_base(&mem);
+    let mut g = match load(&mem, base) {
+        Some(g) => g,
+        None => match boot(&ctx, &mem, base) {
+            Ok(g) => g,
+            Err(Gone) => return,
+        },
+    };
+    // Invariant: state is saved before every yield, and MMIO happens only while
+    // nothing has changed since the last save, so a snapshot always sees both agree.
+    save(&mem, base, &g);
     loop {
-        ctx.wait(Duration::from_millis(100));
+        let fired = ctx.wait(Duration::from_millis(100));
+        if let Some(v) = g.vsock.as_mut() {
+            if fired.contains(&v.dev.irq) && v.dev.ack_interrupt(&ctx).is_err() {
+                return;
+            }
+            let ev = v.service(&ctx, &mem);
+            g.app.resets += u64::from(ev.resets);
+            for i in ev.readable {
+                if let Some((method, path, body)) = http::parse(&v.conns[i].inbuf) {
+                    let resp = http::handle(&mut g.app, &method, &path, &body, now_ms());
+                    v.conns[i].inbuf.clear();
+                    v.write(&ctx, &mem, i, &resp, true);
+                }
+            }
+        }
+        save(&mem, base, &g);
         if ctx.stop_requested() && ctx.park().is_err() {
             return;
         }
